@@ -4,8 +4,10 @@
 
 use super::FrameRequester;
 use super::event_stream::EventSource;
+use crate::render::highlight::follow_terminal_background;
 use crate::terminal_palette::ColorReplies;
 use crate::terminal_palette::DEFAULT_COLOR_QUERY;
+use crate::terminal_palette::default_bg;
 use crate::terminal_palette::set_default_colors;
 use crossterm::event::ColorReportHandoff;
 use crossterm::event::Event;
@@ -135,10 +137,12 @@ impl PaletteSource {
                 self.replies.record(slot, (r, g, b));
             }
             (Phase::Listening, TerminalEvent::ColorSchemeReporting(1)) => {
-                if let Some(colors) = std::mem::take(&mut self.replies).colors()
-                    && set_default_colors(Some(colors))
-                {
-                    self.frames.schedule_frame();
+                if let Some(colors) = std::mem::take(&mut self.replies).colors() {
+                    let previous_background = default_bg();
+                    if set_default_colors(Some(colors)) {
+                        follow_terminal_background(previous_background);
+                        self.frames.schedule_frame();
+                    }
                 }
             }
             _ => {}
