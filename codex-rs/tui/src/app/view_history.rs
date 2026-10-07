@@ -113,12 +113,32 @@ impl App {
 }
 
 impl ThreadView {
+    /// Date the cells replayed next by their item's recorded time, or `fallback`.
+    pub(super) fn set_history_replay_clock(
+        &mut self,
+        server: &AppServerSession,
+        item: Option<(String, String)>,
+        fallback: Option<chrono::DateTime<chrono::Local>>,
+    ) {
+        let item_time =
+            item.zip(self.chat_widget.thread_id())
+                .and_then(|((turn_id, item_id), thread_id)| {
+                    server.history_item_time(thread_id, &turn_id, &item_id)
+                });
+        let clock = item_time
+            .and_then(super::history_times::local_time_ms)
+            .or(fallback);
+        self.history_times.set_replay_clock(clock);
+    }
+
     pub(super) fn consolidate_history_range(
         &mut self,
         output: &mut HistoryOutput<'_>,
         range: std::ops::Range<usize>,
         replacement: &Arc<dyn HistoryCell>,
     ) {
+        self.history_times
+            .inherit(&self.transcript_cells[range.start], replacement);
         self.native_history
             .consolidate(&self.transcript_cells[range.clone()], replacement);
         if output.native_width.is_some() {

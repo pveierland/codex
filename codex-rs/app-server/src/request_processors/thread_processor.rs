@@ -6839,6 +6839,7 @@ fn stored_thread_items_to_entries(
             output_deferred,
             started_at_ms: item.started_at_ms,
             completed_at_ms: item.completed_at_ms,
+            created_at_ms: Some(stored_item.created_at_ms),
             item,
         });
     }

@@ -176,6 +176,13 @@ impl PetImageRenderState {
     }
 }
 
+impl PetImageRenderState {
+    /// Whether an image may still occupy terminal cells outside the text buffers.
+    pub(crate) fn is_displayed(&self) -> bool {
+        self.last_kitty_id.is_some() || self.last_sixel_clear_area.is_some()
+    }
+}
+
 fn render_pet_image(
     writer: &mut impl Write,
     state: &mut PetImageRenderState,

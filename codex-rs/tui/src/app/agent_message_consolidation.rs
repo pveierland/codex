@@ -52,6 +52,7 @@ impl ThreadView {
                     self.native_history.defer(&cell);
                 }
             }
+            self.history_times.record_inserted(&cell);
             self.transcript_cells.push(cell);
         }
 

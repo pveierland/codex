@@ -6,13 +6,14 @@
 use crate::history_cell::ActivityDisclosure;
 use crate::key_hint::ShortcutHint;
 use crate::keymap::KeymapContext;
+use std::collections::HashMap;
 use std::sync::Weak;
 
 use super::*;
 
-const MIN_ENTRY_LIMIT: usize = 64;
-// Bound the work of the linear lookup even for exceptionally tall viewports.
-const MAX_ENTRY_LIMIT: usize = 512;
+/// Enough entries for a tall screen of short entries plus the rows scrolled past, so a frame
+/// never evicts layouts it is about to reuse.
+const MAX_CACHED_ENTRIES: usize = 1024;
 const MAX_CACHED_LAYOUT_BYTES: usize = 8 * 1024 * 1024;
 
 /// The selected activity presentation and any live content that follows it.
@@ -145,10 +146,14 @@ fn is_rich_user_prompt(cell: &dyn HistoryCell, mode: HistoryRenderMode) -> bool 
 #[derive(Default)]
 pub(super) struct LayoutCache {
     pub(super) images: image_requests::TranscriptImages,
-    entries: Vec<CachedLayout>,
-    viewport_height: u16,
+    /// One entry per source cell, keyed by its allocation; the weak reference keeps the key from
+    /// being reused while the entry exists.
+    entries: HashMap<usize, CachedLayout>,
     document_resize_preview: bool,
     frame: u64,
+    /// Increases on every lookup, ordering entries for least-recently-used eviction.
+    clock: u64,
+    retained_bytes: usize,
     render_state: Option<RenderState>,
     #[cfg(test)]
     dot_test_size: Option<Option<(u32, u32)>>,
@@ -165,12 +170,18 @@ struct RenderState {
 }
 
 struct CachedLayout {
+    /// Holds the source allocation so its address, the entry's key, is not reused.
     source: Weak<dyn HistoryCell>,
     width: u16,
     presentation: CellPresentation,
     layout: Arc<TextLayout>,
     rendered_frame: u64,
     animation_tick: Option<u64>,
+    last_used: u64,
+}
+
+fn cache_key(cell: &Arc<dyn HistoryCell>) -> usize {
+    Arc::as_ptr(cell).cast::<()>() as usize
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -436,7 +447,7 @@ impl LayoutCache {
     }
 
     pub(super) fn has_mutable_source(&self) -> bool {
-        self.entries.iter().any(|entry| {
+        self.entries.values().any(|entry| {
             entry
                 .source
                 .upgrade()
@@ -444,9 +455,7 @@ impl LayoutCache {
         })
     }
 
-    pub(super) fn begin_frame(&mut self, viewport_height: u16, cell_size: Option<(u32, u32)>) {
-        self.viewport_height = viewport_height;
-        self.trim_to_viewport();
+    pub(super) fn begin_frame(&mut self, cell_size: Option<(u32, u32)>) {
         self.frame = self.frame.wrapping_add(/*rhs*/ 1);
         let state = RenderState {
             theme: crate::render::highlight::syntax_theme_revision(),
@@ -462,12 +471,44 @@ impl LayoutCache {
             ..state
         };
         if self.render_state.as_ref() != Some(&state) {
-            self.entries.clear();
+            self.clear();
             self.render_state = Some(state);
         }
         if let Some(source) = self.images.poll() {
-            self.entries.retain(|entry| !entry.source.ptr_eq(&source));
+            let key = Weak::as_ptr(&source).cast::<()>() as usize;
+            if self
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.source.ptr_eq(&source))
+                && let Some(entry) = self.entries.remove(&key)
+            {
+                self.retained_bytes -= retained_bytes(&entry.layout);
+            }
         }
+    }
+
+    /// The entry cached for `cell` that is still current, marked as just used.
+    ///
+    /// The entry must have been laid out at `width`, unless `any_width` allows rewrapping it.
+    fn current_entry(
+        &mut self,
+        cell: &Arc<dyn HistoryCell>,
+        width: u16,
+        any_width: bool,
+        matches: impl FnOnce(&CellPresentation) -> bool,
+    ) -> Option<&mut CachedLayout> {
+        let animation_tick = cell.transcript_animation_tick();
+        self.clock += 1;
+        let entry = self.entries.get_mut(&cache_key(cell))?;
+        if !(entry.width == width || any_width)
+            || !matches(&entry.presentation)
+            || !(entry.rendered_frame == self.frame
+                || (cell.has_stable_transcript_height() && entry.animation_tick == animation_tick))
+        {
+            return None;
+        }
+        entry.last_used = self.clock;
+        Some(entry)
     }
 
     pub(super) fn get(
@@ -482,29 +523,23 @@ impl LayoutCache {
         if !presentation.detailed && crate::thread_transcript::is_hidden_activity_detail(cell) {
             return Arc::new(TextLayout::new(Vec::new(), width));
         }
-        let source = Arc::downgrade(cell);
-        let animation_tick = cell.transcript_animation_tick();
-        if let Some(index) = self.entries.iter().position(|entry| {
-            (entry.width == width || self.document_resize_preview)
-                && entry.presentation == presentation
-                && entry.source.ptr_eq(&source)
-                && (entry.rendered_frame == self.frame
-                    || (cell.has_stable_transcript_height()
-                        && entry.animation_tick == animation_tick))
-        }) {
-            let entry = &mut self.entries[index];
-            if entry.width != width {
-                // Keep the document's styled source and links while the divider moves.
-                entry.layout = Arc::new(entry.layout.rewrap(width));
-                entry.width = width;
+        let any_width = self.document_resize_preview;
+        if let Some(entry) =
+            self.current_entry(cell, width, any_width, |cached| *cached == presentation)
+        {
+            if entry.width == width {
+                return Arc::clone(&entry.layout);
             }
+            // Keep the document's styled source and links while the divider moves.
+            let rewrapped = Arc::new(entry.layout.rewrap(width));
+            let previous = std::mem::replace(&mut entry.layout, rewrapped);
+            entry.width = width;
             let layout = Arc::clone(&entry.layout);
-            if index + 1 != self.entries.len() {
-                let entry = self.entries.remove(index);
-                self.entries.push(entry);
-            }
+            self.retained_bytes =
+                self.retained_bytes - retained_bytes(&previous) + retained_bytes(&layout);
             return layout;
         }
+        let source = Arc::downgrade(cell);
         let mut layout = render();
         if !presentation.summarized
             && let Some(protocol) = presentation.image_protocol
@@ -549,15 +584,21 @@ impl LayoutCache {
         } else {
             layout
         });
-        self.entries.retain(|entry| !entry.source.ptr_eq(&source));
-        self.entries.push(CachedLayout {
-            source,
-            width,
-            presentation,
-            layout: Arc::clone(&layout),
-            rendered_frame: self.frame,
-            animation_tick,
-        });
+        self.retained_bytes += retained_bytes(&layout);
+        if let Some(replaced) = self.entries.insert(
+            cache_key(cell),
+            CachedLayout {
+                source,
+                width,
+                presentation,
+                layout: Arc::clone(&layout),
+                rendered_frame: self.frame,
+                animation_tick: cell.transcript_animation_tick(),
+                last_used: self.clock,
+            },
+        ) {
+            self.retained_bytes -= retained_bytes(&replaced.layout);
+        }
         self.evict();
         layout
     }
@@ -569,71 +610,72 @@ impl LayoutCache {
         presentation: CellPresentation,
         render: impl FnOnce() -> TextLayout,
     ) -> bool {
-        let source = Arc::downgrade(cell);
-        let animation_tick = cell.transcript_animation_tick();
-        if let Some(index) = self.entries.iter().position(|entry| {
-            entry.width == width
-                && entry.presentation.expanded == presentation.expanded
-                && entry.presentation.disclosure == presentation.disclosure
-                && entry.presentation.detailed == presentation.detailed
-                && entry.presentation.image_protocol == presentation.image_protocol
-                && entry.source.ptr_eq(&source)
-                && (entry.rendered_frame == self.frame
-                    || (cell.has_stable_transcript_height()
-                        && entry.animation_tick == animation_tick))
+        if let Some(entry) = self.current_entry(cell, width, /*any_width*/ false, |cached| {
+            cached.expanded == presentation.expanded
+                && cached.disclosure == presentation.disclosure
+                && cached.detailed == presentation.detailed
+                && cached.image_protocol == presentation.image_protocol
         }) {
-            let visible = self.entries[index].layout.row_count() > 0;
-            if index + 1 != self.entries.len() {
-                let entry = self.entries.remove(index);
-                self.entries.push(entry);
-            }
-            return visible;
+            return entry.layout.row_count() > 0;
         }
         self.get(cell, width, presentation, render).row_count() > 0
     }
 
     pub(super) fn clear_summaries(&mut self) {
-        self.entries.retain(|entry| !entry.presentation.summarized);
+        let mut released = 0;
+        self.entries.retain(|_, entry| {
+            let keep = !entry.presentation.summarized;
+            if !keep {
+                released += retained_bytes(&entry.layout);
+            }
+            keep
+        });
+        self.retained_bytes -= released;
     }
 
     pub(super) fn clear(&mut self) {
         self.entries.clear();
+        self.retained_bytes = 0;
     }
 
-    fn trim_to_viewport(&mut self) {
-        // Painting and pagination each visit a screenful. The paging check reads
-        // one entry past its threshold, and painting also checks the latest entry.
-        let limit =
-            (2 * usize::from(self.viewport_height) + 2).clamp(MIN_ENTRY_LIMIT, MAX_ENTRY_LIMIT);
-        if self.entries.len() > limit {
-            self.entries.drain(..self.entries.len() - limit);
-        }
-    }
-
+    /// Drop least recently used entries, a quarter of the limit at a time so eviction stays
+    /// rare. Retain the newest entry even when oversized rather than repeatedly laying it out.
     fn evict(&mut self) {
-        self.trim_to_viewport();
-        let retained_bytes = |entry: &CachedLayout| {
-            entry.layout.text().len()
-                + entry.layout.mapping_bytes
-                + images::retained_bytes(&entry.layout)
-                + entry
-                    .layout
-                    .embedded_images
-                    .iter()
-                    .map(|(_, _, image)| image.pixels.len())
-                    .sum::<usize>()
-                + entry
-                    .layout
-                    .image
-                    .as_ref()
-                    .map_or(0, |image| image.pixels.len())
-        };
-        let mut bytes = self.entries.iter().map(retained_bytes).sum::<usize>();
-        // Retain a single oversized entry rather than repeatedly laying it out while visible.
-        while self.entries.len() > 1 && bytes > MAX_CACHED_LAYOUT_BYTES {
-            bytes -= retained_bytes(&self.entries.remove(/*index*/ 0));
+        if self.entries.len() <= MAX_CACHED_ENTRIES
+            && self.retained_bytes <= MAX_CACHED_LAYOUT_BYTES
+        {
+            return;
+        }
+        let mut by_age = self
+            .entries
+            .iter()
+            .map(|(key, entry)| (entry.last_used, *key))
+            .collect::<Vec<_>>();
+        by_age.sort_unstable();
+        let keep_entries = MAX_CACHED_ENTRIES - MAX_CACHED_ENTRIES / 4;
+        let keep_bytes = MAX_CACHED_LAYOUT_BYTES - MAX_CACHED_LAYOUT_BYTES / 4;
+        for (_, key) in &by_age[..by_age.len() - 1] {
+            if self.entries.len() <= keep_entries && self.retained_bytes <= keep_bytes {
+                break;
+            }
+            if let Some(entry) = self.entries.remove(key) {
+                self.retained_bytes -= retained_bytes(&entry.layout);
+            }
         }
     }
+}
+
+/// Memory a cached layout keeps alive: its text, mappings, and any decoded images.
+fn retained_bytes(layout: &TextLayout) -> usize {
+    layout.text().len()
+        + layout.mapping_bytes
+        + images::retained_bytes(layout)
+        + layout
+            .embedded_images
+            .iter()
+            .map(|(_, _, image)| image.pixels.len())
+            .sum::<usize>()
+        + layout.image.as_ref().map_or(0, |image| image.pixels.len())
 }
 
 #[cfg(test)]

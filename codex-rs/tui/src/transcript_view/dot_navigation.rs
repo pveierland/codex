@@ -65,7 +65,7 @@ impl TranscriptView {
         width: u16,
         cap: u16,
     ) -> u16 {
-        self.measured_dot_frame = Some(self.begin_frame(Rect::new(0, 0, width, cap), cells));
+        self.measured_dot_frame = Some(self.begin_frame(cells));
         self.prepare_width(width);
         let snapshot = self.snapshot_cells();
         let cells = snapshot.as_deref().unwrap_or(cells);

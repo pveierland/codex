@@ -247,6 +247,7 @@ mod experimental_features;
 mod feedback_upload;
 mod file_change_approvals;
 mod history_pagination;
+mod history_times;
 mod history_ui;
 mod input;
 mod link_hover;

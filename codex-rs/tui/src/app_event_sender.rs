@@ -193,6 +193,7 @@ impl AppEventSender {
                 && matches!(
                     event,
                     AppEvent::InsertHistoryCell(_)
+                        | AppEvent::HistoryReplayClock { .. }
                         | AppEvent::StartCommitAnimation
                         | AppEvent::StopCommitAnimation
                         | AppEvent::CommitRealtimeTranscriptHistory

@@ -85,6 +85,7 @@ impl ThreadView {
             output.redraw = true;
         }
         self.transcript_cells.push(cell.clone());
+        self.history_times.record_inserted(&cell);
         if output.native_width.is_some() && !self.native_history.insert(&cell) {
             output.print = Some(HistoryPrint::Cell(cell));
         } else {

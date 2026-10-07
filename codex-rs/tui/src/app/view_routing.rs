@@ -178,6 +178,12 @@ impl App {
         {
             return None;
         }
+        if let AppEvent::HistoryReplayClock { item, fallback } = *event {
+            self.thread_views
+                .get_including_voice_mut(key, &mut self.background_voice)?
+                .set_history_replay_clock(server, item, fallback);
+            return None;
+        }
         if let AppEvent::InsertHistoryCell(cell) = &mut *event {
             if key.backend_id == server.backend_id() {
                 self.prepare_collab_history(server, cell.as_mut());

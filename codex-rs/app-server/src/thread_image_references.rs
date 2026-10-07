@@ -224,6 +224,7 @@ pub(crate) fn project_items(items: Vec<ThreadItemEntry>) -> ThreadItemRows {
                 output_deferred: entry.output_deferred,
                 started_at_ms: entry.started_at_ms,
                 completed_at_ms: entry.completed_at_ms,
+                created_at_ms: entry.created_at_ms,
             },
         })
         .collect();

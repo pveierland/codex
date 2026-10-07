@@ -1,6 +1,5 @@
 //! Bounded app-server transcript loading for resume, fork, and transcript views.
 
-use codex_app_server_protocol::ThreadItem;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
@@ -14,6 +13,8 @@ use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::SortDirection;
 use codex_app_server_protocol::Thread;
 use codex_app_server_protocol::ThreadHistoryMode;
+use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol::ThreadItemEntry;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadItemsListCursor;
 use codex_app_server_protocol::ThreadItemsListParams;
@@ -179,8 +180,22 @@ fn prepend_older_turns(turns: &mut Vec<Turn>, mut older: Vec<Turn>) {
 // Turn metadata can extend before the loaded item window. Inside the window an empty
 // terminal turn is genuinely itemless and its notice is ready to replay.
 fn mark_loaded_notices(turns: &mut [Turn], state: &mut ThreadHistoryPagination) {
-    let mut in_window = state.next_item_cursor.is_none();
-    if in_window && state.preloaded && !state.incomplete && state.next_turn_cursor.is_some() {
+    mark_notices(turns, notice_window(state));
+}
+
+/// Where the loaded item window starts once a page is merged, and which notices it settles.
+#[derive(Clone, Copy, Debug)]
+struct NoticeWindow {
+    /// The window already includes the oldest turn.
+    complete: bool,
+    /// Failed turns replay their notices too.
+    failed_turns: bool,
+}
+
+/// Settle `state` after a merged page and describe the window for [`mark_notices`].
+fn notice_window(state: &mut ThreadHistoryPagination) -> NoticeWindow {
+    let complete = state.next_item_cursor.is_none();
+    if complete && state.preloaded && !state.incomplete && state.next_turn_cursor.is_some() {
         // An empty held page requests older metadata after the last item.
         state.next_item_cursor = Some(String::new());
         state.held_items = Some(ThreadItemsListResponse {
@@ -189,11 +204,19 @@ fn mark_loaded_notices(turns: &mut [Turn], state: &mut ThreadHistoryPagination) 
             backwards_cursor: None,
         });
     }
+    NoticeWindow {
+        complete,
+        failed_turns: state.preloaded,
+    }
+}
+
+fn mark_notices(turns: &mut [Turn], window: NoticeWindow) {
+    let mut in_window = window.complete;
     for turn in turns {
         in_window |= !turn.items.is_empty();
         if in_window
             && (turn.status == TurnStatus::Interrupted
-                || (state.preloaded && turn.status == TurnStatus::Failed))
+                || (window.failed_turns && turn.status == TurnStatus::Failed))
             && turn.items_view == TurnItemsView::NotLoaded
         {
             turn.items_view = TurnItemsView::Summary;
@@ -468,35 +491,49 @@ impl AppServerSession {
         }
     }
 
-    pub(crate) async fn apply_older_history_page(
+    /// Fetch the turn metadata an older page needs, without touching the thread's turns.
+    ///
+    /// `known_turn_ids` lists the turns already loaded. Apply the result with
+    /// [`OlderHistoryPage::apply`]; keeping the two steps apart lets callers avoid holding the
+    /// thread's store across these requests.
+    pub(crate) async fn fetch_older_history_page(
         &mut self,
         thread_id: ThreadId,
         cursor: &str,
         page: ThreadItemsListResponse,
-        turns: &mut Vec<Turn>,
-    ) -> Result<Vec<(String, ThreadItemPayload)>> {
+        mut known_turn_ids: HashSet<String>,
+    ) -> Result<OlderHistoryPage> {
         if !self.is_older_history_page_pending(thread_id, cursor) {
-            return Ok(Vec::new());
+            return Ok(OlderHistoryPage::default());
         }
         let Some(mut state) = self.history_pagination.get(&thread_id).cloned() else {
-            return Ok(Vec::new());
+            return Ok(OlderHistoryPage::default());
         };
+        // Older metadata a preload held back is requested before the page's own turns.
+        let mut metadata = Vec::new();
         if let Some(held) = state.held_items.take() {
             if held.data.is_empty()
                 && let Some(cursor) = state.next_turn_cursor.take()
             {
-                self.prepend_metadata(thread_id, cursor, &mut state, turns)
-                    .await?;
+                metadata = self.fetch_metadata(thread_id, cursor, &mut state).await?;
+                known_turn_ids.extend(metadata.iter().map(|turn| turn.id.clone()));
             }
             state.next_item_cursor = None;
         }
-        let items = self
-            .merge_thread_item_page(thread_id, page, &mut state, turns, usize::MAX)
+        let mut page = self
+            .fetch_page_turns(
+                thread_id,
+                page,
+                &mut state,
+                &mut known_turn_ids,
+                /*max_pages*/ usize::MAX,
+            )
             .await?;
-        mark_loaded_notices(turns, &mut state);
+        page.turns.extend(metadata.into_iter().rev());
+        let page = page.marking_loaded_notices(notice_window(&mut state));
         state.loading_older = false;
         self.history_pagination.insert(thread_id, state);
-        Ok(items)
+        Ok(page)
     }
 
     pub(crate) async fn thread_items_page(
@@ -600,6 +637,18 @@ impl AppServerSession {
         state: &mut ThreadHistoryPagination,
         turns: &mut Vec<Turn>,
     ) -> Result<()> {
+        let older = self.fetch_metadata(thread_id, cursor, state).await?;
+        prepend_older_turns(turns, older);
+        Ok(())
+    }
+
+    /// Fetch the turn metadata page at `cursor`, newest first, and advance the turn cursor.
+    async fn fetch_metadata(
+        &mut self,
+        thread_id: ThreadId,
+        cursor: String,
+        state: &mut ThreadHistoryPagination,
+    ) -> Result<Vec<Turn>> {
         let page = self
             .thread_turns_page(thread_id, Some(cursor.clone()), HISTORY_TURN_PAGE_LIMIT)
             .await?;
@@ -609,8 +658,7 @@ impl AppServerSession {
             &mut state.seen_turn_cursors,
             &mut state.incomplete,
         );
-        prepend_older_turns(turns, page.data);
-        Ok(())
+        Ok(page.data)
     }
 
     async fn merge_thread_item_page(
@@ -621,6 +669,28 @@ impl AppServerSession {
         turns: &mut Vec<Turn>,
         max_pages: usize,
     ) -> Result<Vec<(String, ThreadItemPayload)>> {
+        let mut known_turn_ids = turns
+            .iter()
+            .map(|turn| turn.id.clone())
+            .collect::<HashSet<_>>();
+        let page = self
+            .fetch_page_turns(thread_id, page, state, &mut known_turn_ids, max_pages)
+            .await?;
+        page.apply(turns)
+    }
+
+    /// Advance the item cursor, fetch metadata for turns the page needs, and record item times.
+    ///
+    /// At most `max_pages` turn cursors are followed in total; an item whose turn is still
+    /// unknown afterwards marks the history incomplete.
+    async fn fetch_page_turns(
+        &mut self,
+        thread_id: ThreadId,
+        page: ThreadItemsListResponse,
+        state: &mut ThreadHistoryPagination,
+        known_turn_ids: &mut HashSet<String>,
+        max_pages: usize,
+    ) -> Result<OlderHistoryPage> {
         state.next_item_cursor = recovery_cursor(
             state.next_item_cursor.as_deref(),
             page.next_cursor,
@@ -630,12 +700,15 @@ impl AppServerSession {
         let mut missing_turn_ids = page
             .data
             .iter()
-            .filter(|entry| !turns.iter().any(|turn| turn.id == entry.turn_id))
+            .filter(|entry| !known_turn_ids.contains(&entry.turn_id))
             .map(|entry| entry.turn_id.clone())
             .collect::<HashSet<_>>();
-        let mut items = Vec::new();
-        for entry in page.data {
-            while !turns.iter().any(|turn| turn.id == entry.turn_id)
+        // Fetch metadata before touching `turns`, so a failed request leaves them unchanged.
+        let mut fetched_turns = Vec::new();
+        // Items a preload holds back until older history is explicitly paged.
+        let mut held = HashSet::new();
+        for (index, entry) in page.data.iter().enumerate() {
+            while !known_turn_ids.contains(&entry.turn_id)
                 && state.seen_turn_cursors.len() < max_pages
             {
                 let Some(cursor) = state.next_turn_cursor.take() else {
@@ -660,39 +733,67 @@ impl AppServerSession {
                 );
                 for turn in &page.data {
                     missing_turn_ids.remove(&turn.id);
+                    known_turn_ids.insert(turn.id.clone());
                 }
-                prepend_older_turns(turns, page.data);
+                fetched_turns.splice(0..0, page.data.into_iter().rev());
             }
-            let Some(turn) = turns.iter_mut().find(|turn| turn.id == entry.turn_id) else {
+            // Its item is skipped when applying the page.
+            if !known_turn_ids.contains(&entry.turn_id) {
                 if state.preloaded && state.next_turn_cursor.is_some() {
-                    let held = state.held_items.get_or_insert_with(|| {
-                        // Advertise older history locally. Resume the real cursor after these items.
-                        let next_cursor = state.next_item_cursor.replace(String::new());
-                        if let Some(next) = &next_cursor {
-                            state.seen_item_cursors.remove(next);
-                        }
-                        ThreadItemsListResponse {
-                            data: Vec::new(),
-                            next_cursor,
-                            backwards_cursor: None,
-                        }
-                    });
-                    held.data.push(entry);
+                    held.insert(index);
                     continue;
                 }
                 state.incomplete = true;
-                continue;
-            };
-            if !turn.items.iter().any(|item| item.id() == entry.item.id()) {
-                let turn_id = entry.turn_id.clone();
-                let item = ThreadItem::try_from(entry)?;
-                items.push((turn_id, item.payload.clone()));
-                turn.items.insert(/*index*/ 0, item);
-                turn.items_view = TurnItemsView::Summary;
             }
         }
-        items.reverse();
-        Ok(items)
+        let times = self.history_item_times.entry(thread_id).or_default();
+        for entry in &page.data {
+            if let Some(time) = entry.started_at_ms.or(entry.created_at_ms) {
+                times.insert((entry.turn_id.clone(), entry.item.id().to_string()), time);
+            }
+        }
+        let mut entries = Vec::with_capacity(page.data.len());
+        let mut held_entries = Vec::new();
+        for (index, entry) in page.data.into_iter().enumerate() {
+            if held.contains(&index) {
+                held_entries.push(entry);
+            } else {
+                entries.push(entry);
+            }
+        }
+        if !held_entries.is_empty() {
+            let held = state.held_items.get_or_insert_with(|| {
+                // Advertise older history locally. Resume the real cursor after these items.
+                let next_cursor = state.next_item_cursor.replace(String::new());
+                if let Some(next) = &next_cursor {
+                    state.seen_item_cursors.remove(next);
+                }
+                ThreadItemsListResponse {
+                    data: Vec::new(),
+                    next_cursor,
+                    backwards_cursor: None,
+                }
+            });
+            held.data.extend(held_entries);
+        }
+        Ok(OlderHistoryPage {
+            turns: fetched_turns,
+            entries,
+            notices: None,
+        })
+    }
+
+    /// When a paged history item happened, in Unix milliseconds, if the server recorded it.
+    pub(crate) fn history_item_time(
+        &self,
+        thread_id: ThreadId,
+        turn_id: &str,
+        item_id: &str,
+    ) -> Option<i64> {
+        self.history_item_times
+            .get(&thread_id)?
+            .get(&(turn_id.to_string(), item_id.to_string()))
+            .copied()
     }
 
     /// Hydrates paginated threads through bounded turn and item pages.
@@ -720,6 +821,7 @@ impl AppServerSession {
             return Ok(());
         }
 
+        self.history_item_times.remove(&thread_id);
         // A missing cursor in a paginated saved-chat resume means this stream was
         // empty when subscribed. An unanchored page would also contain later live events.
         let anchored = self.attachment_subscribed == Some(true);
@@ -958,6 +1060,83 @@ fn rendered_history_rows(
         let height = usize::from(cell.desired_height_for_mode(width, mode));
         rows + height + usize::from(height != 0 && rows != 0 && !cell.is_stream_continuation())
     })
+}
+
+/// An older history page and the turn metadata it needs, ready to apply to the loaded turns.
+#[derive(Debug, Default)]
+pub(crate) struct OlderHistoryPage {
+    /// Turns the page needed that were not loaded, oldest first.
+    turns: Vec<Turn>,
+    /// The page's items, newest first.
+    entries: Vec<ThreadItemEntry>,
+    /// The loaded item window past this page, when applying it settles which turn notices
+    /// are ready to replay.
+    notices: Option<NoticeWindow>,
+}
+
+impl OlderHistoryPage {
+    fn marking_loaded_notices(mut self, window: NoticeWindow) -> Self {
+        self.notices = Some(window);
+        self
+    }
+
+    /// Add the page to `turns` and return its new items with their turns, oldest first.
+    ///
+    /// Turns that appeared while the page was fetched are kept as they are.
+    pub(crate) fn apply(self, turns: &mut Vec<Turn>) -> Result<Vec<(String, ThreadItemPayload)>> {
+        prepend_older_turns(turns, self.turns.into_iter().rev().collect());
+        let items = prepend_page_items(turns, self.entries)?;
+        if let Some(window) = self.notices {
+            mark_notices(turns, window);
+        }
+        Ok(items)
+    }
+}
+
+/// Prepend a newest-first page of entries to their turns, skipping items a turn already has.
+///
+/// Returns the new items oldest first. Work is bounded by the page and the turns it touches, so
+/// paging through a long thread does not slow down as more of it is loaded.
+fn prepend_page_items(
+    turns: &mut [Turn],
+    entries: Vec<ThreadItemEntry>,
+) -> Result<Vec<(String, ThreadItemPayload)>> {
+    let mut added: HashMap<usize, Vec<ThreadItem>> = HashMap::new();
+    let mut items = Vec::new();
+    {
+        let turn_indices = turns
+            .iter()
+            .enumerate()
+            .map(|(index, turn)| (turn.id.as_str(), index))
+            .collect::<HashMap<_, _>>();
+        let mut known_items: HashMap<usize, HashSet<&str>> = HashMap::new();
+        let mut page_items = HashSet::new();
+        for entry in entries {
+            let Some(&index) = turn_indices.get(entry.turn_id.as_str()) else {
+                continue;
+            };
+            let known = known_items
+                .entry(index)
+                .or_insert_with(|| turns[index].items.iter().map(ThreadItem::id).collect());
+            if known.contains(entry.item.id())
+                || !page_items.insert((index, entry.item.id().to_string()))
+            {
+                continue;
+            }
+            let turn_id = entry.turn_id.clone();
+            let item = ThreadItem::try_from(entry)?;
+            items.push((turn_id, item.payload.clone()));
+            added.entry(index).or_default().push(item);
+        }
+    }
+    for (index, mut new_items) in added {
+        new_items.reverse();
+        let turn = &mut turns[index];
+        turn.items.splice(0..0, new_items);
+        turn.items_view = TurnItemsView::Summary;
+    }
+    items.reverse();
+    Ok(items)
 }
 
 #[cfg(test)]

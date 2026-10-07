@@ -85,15 +85,16 @@ async fn cloud_history_overlaps_initial_pages_only_during_prepared_navigation()
     assert_eq!(session.older_item_cursor(id), None);
     session.stage_preloaded_items(id);
     let (cursor, page) = session.take_deferred_history_page(id).unwrap();
+    let known_turn_ids = thread.turns.iter().map(|turn| turn.id.clone()).collect();
     let mut older =
-        Box::pin(session.apply_older_history_page(id, &cursor, page.unwrap(), &mut thread.turns));
+        Box::pin(session.fetch_older_history_page(id, &cursor, page.unwrap(), known_turn_ids));
     assert!(futures::poll!(&mut older).is_pending());
     let request = commands.try_recv()?;
     assert!(matches!(request.operation, CloudOperation::Request(r)
         if matches!(&*r, ClientRequest::ThreadTurnsList { params, .. } if params.cursor.as_deref() == Some("older"))));
     let page = json!({"data": [{"id": "earlier", "status": "failed", "items": [], "itemsView": "notLoaded"}]});
     request.response.send(Ok(Ok(page))).unwrap();
-    assert!(older.await?.is_empty());
+    assert!(older.await?.apply(&mut thread.turns)?.is_empty());
     assert_eq!(thread.turns[0].items_view, super::TurnItemsView::Summary);
     assert!(!session.has_older_history(id));
     Ok(())

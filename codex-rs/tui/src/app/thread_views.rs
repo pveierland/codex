@@ -3,6 +3,7 @@
 
 use super::App;
 use super::InitialHistoryReplayBuffer;
+use super::history_times::HistoryTimes;
 use super::native_history::NativeHistory;
 use super::recap::RecapState;
 use super::startup_prompts::SkillLoadWarningState;
@@ -47,6 +48,8 @@ pub(crate) struct ThreadView {
     pub(super) parked: Option<ParkedView>,
     pub(crate) chat_widget: ChatWidget,
     pub(crate) transcript_cells: Vec<Arc<dyn HistoryCell>>,
+    /// When each transcript entry happened, shown while reading history.
+    pub(super) history_times: HistoryTimes,
     pub(crate) transcript_view: TranscriptView,
     /// Reading revision to rebind when the new snapshot has finished replaying.
     pub(super) before_replay: Option<TranscriptView>,
@@ -130,6 +133,11 @@ impl ThreadView {
             parked: None,
             chat_widget,
             transcript_cells: Vec::new(),
+            #[cfg(not(test))]
+            history_times: HistoryTimes::default(),
+            // Test transcripts must not depend on the clock or time zone.
+            #[cfg(test)]
+            history_times: HistoryTimes::disabled(),
             transcript_view: TranscriptView::default(),
             before_replay: None,
             native_history: NativeHistory::default(),

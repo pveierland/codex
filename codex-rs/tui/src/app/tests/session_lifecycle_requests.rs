@@ -3180,6 +3180,7 @@ async fn cloud_resume_picker_case(prefix: Option<&'static str>) -> Result<()> {
                                 output_deferred: false,
                                 started_at_ms: item.started_at_ms,
                                 completed_at_ms: item.completed_at_ms,
+                                created_at_ms: None,
                                 item,
                             }
                         }));

@@ -139,6 +139,8 @@ impl ThreadView {
         group: Arc<dyn HistoryCell>,
         overlay: Option<&mut Overlay>,
     ) {
+        self.history_times
+            .inherit(&self.transcript_cells[range.start], &group);
         self.native_history
             .consolidate(&self.transcript_cells[range.clone()], &group);
         self.transcript_view

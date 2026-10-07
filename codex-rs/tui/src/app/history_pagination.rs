@@ -1,5 +1,6 @@
 //! Load bounded history pages into the transcript before updating its owned or inline viewport.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 
 use super::view_history::HistoryOutput;
@@ -11,6 +12,7 @@ use crate::pager_overlay::TranscriptHistoryState;
 use crate::thread_transcript::RawReasoningVisibility;
 use crate::thread_transcript::TranscriptCells;
 use crate::thread_transcript::thread_items_to_transcript_cells;
+use crate::thread_transcript::thread_items_to_transcript_cells_with_sources;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ThreadItemsListResponse;
 
@@ -20,6 +22,9 @@ mod completion;
 mod page_view;
 
 const SCROLLBACK_REFILL_MAX_WAIT: Duration = Duration::from_secs(5);
+
+/// When projected history entries happened, keyed by [`history_times::key`].
+type HistoryCellTimes = HashMap<usize, chrono::DateTime<chrono::Local>>;
 
 impl App {
     /// Start one bounded page request shared by scrollback refill and the transcript overlay.
@@ -139,46 +144,82 @@ impl App {
             app_server.cancel_older_history_page(thread_id, cursor);
             return Ok(());
         };
-        let (cwd, mut turns) = {
+        // Fetch without holding the store, then apply the page to the stored turns in place.
+        // Copying every loaded turn per page made each page slower than the last.
+        // Itemless turns whose notices are already on screen must not be projected again.
+        let (known_turn_ids, rendered) = {
+            use codex_app_server_protocol::TurnItemsView;
             let store = store.lock().await;
+            let rendered = store
+                .turns
+                .iter()
+                .filter(|turn| turn.items.is_empty() && turn.items_view != TurnItemsView::NotLoaded)
+                .map(|turn| turn.id.clone())
+                .collect::<HashSet<_>>();
             (
-                store
-                    .session
-                    .as_ref()
-                    .map(|session| session.cwd.to_path_buf())
-                    .unwrap_or_else(|| self.config.cwd.to_path_buf()),
-                store.turns.clone(),
+                store.turns.iter().map(|turn| turn.id.clone()).collect(),
+                rendered,
             )
         };
-        use codex_app_server_protocol::TurnItemsView;
-        let rendered = turns
-            .iter()
-            .filter(|turn| turn.items.is_empty() && turn.items_view != TurnItemsView::NotLoaded)
-            .map(|turn| turn.id.clone())
-            .collect::<HashSet<_>>();
-        let items = app_server
-            .apply_older_history_page(thread_id, cursor, page, &mut turns)
+        let page = app_server
+            .fetch_older_history_page(thread_id, cursor, page, known_turn_ids)
             .await?;
+        let mut store = store.lock().await;
+        let cwd = store
+            .session
+            .as_ref()
+            .map(|session| session.cwd.to_path_buf())
+            .unwrap_or_else(|| self.config.cwd.to_path_buf());
+        let loaded_turns = store.turns.len();
+        let items = page.apply(&mut store.turns)?;
+        let turns = &store.turns;
+        let mut page_turns =
+            leading_page_turns(turns, &items).max(turns.len().saturating_sub(loaded_turns));
+        // Itemless turns after the page's items can carry notices this page settled.
+        while turns
+            .get(page_turns)
+            .is_some_and(|turn| turn.items.is_empty())
+        {
+            page_turns += 1;
+        }
         // Only project newly loaded notices. The store retains its existing loaded markers.
-        for turn in &mut turns {
+        let mut projected_turns = turns[..page_turns].to_vec();
+        for turn in &mut projected_turns {
             if rendered.contains(&turn.id) {
                 // Interleaved items can arrive after this notice was shown.
                 turn.error = None;
-                turn.items_view = TurnItemsView::NotLoaded;
+                turn.items_view = codex_app_server_protocol::TurnItemsView::NotLoaded;
             }
         }
-        let hidden_item_ids = hidden_review_item_ids(&turns);
+        let hidden_item_ids = hidden_review_item_ids_through(turns, page_turns);
         let visibility = if self.config.show_raw_agent_reasoning {
             RawReasoningVisibility::Visible
         } else {
             RawReasoningVisibility::Hidden
         };
         let width = tui.terminal.last_known_screen_size.width;
-        self.remove_hidden_review_cells(tui, &turns, &hidden_item_ids, thread_id, &cwd, visibility);
+        // Only prompts that were already rendered can need removal.
+        let page_item_ids = items
+            .iter()
+            .map(|(turn_id, item)| (turn_id.as_str(), item.id()))
+            .collect::<HashSet<_>>();
+        let revealed_item_ids = hidden_item_ids
+            .iter()
+            .copied()
+            .filter(|id| !page_item_ids.contains(id))
+            .collect::<HashSet<_>>();
+        self.remove_hidden_review_cells(
+            tui,
+            turns,
+            &revealed_item_ids,
+            thread_id,
+            &cwd,
+            visibility,
+        );
         let split_turn = items
             .last()
             .and_then(|(turn_id, last)| {
-                turns.iter().find(|turn| {
+                turns[..page_turns].iter().find(|turn| {
                     turn.id == *turn_id
                         && matches!(turn.status, TurnStatus::Completed | TurnStatus::Interrupted)
                         && turn.items.last().is_some_and(|item| item.id() != last.id())
@@ -188,15 +229,16 @@ impl App {
         let split_insertion = self
             .view_for_thread(thread_id)
             .and_then(|target| split_image_insertion(&target.transcript_cells, split_turn));
-        let (mut cells, split_images) = self.project_older_history_cells(
+        let (mut cells, split_images, times) = self.project_older_history_cells(
             items,
-            &turns,
+            &projected_turns,
             &hidden_item_ids,
             thread_id,
             &cwd,
             visibility,
             split_insertion.is_some(),
             app_server.pages_on_demand(Some(thread_id)),
+            |turn_id, item_id| app_server.history_item_time(thread_id, turn_id, item_id),
         );
         for cell in &mut cells {
             if let Some(cell) = Arc::get_mut(cell) {
@@ -204,20 +246,27 @@ impl App {
             }
         }
         let has_older = app_server.has_older_history(thread_id);
-        if let Some((target, overlay)) = self.history_page_target(thread_id)
-            && target.insert_older_page(
+        if let Some((target, overlay)) = self.history_page_target(thread_id) {
+            // Recorded times keep weak references, which would stop the cells from being
+            // updated in place above, so they are recorded once the cells are final.
+            for cell in cells.iter().chain(&split_images) {
+                if let Some(at) = times.get(&history_times::key(cell)) {
+                    target.history_times.record(cell, *at);
+                }
+            }
+            if target.insert_older_page(
                 overlay,
                 cells,
                 split_images,
                 split_insertion,
-                &turns,
+                turns,
                 has_older,
-            )
-            && !parked
-        {
-            self.close_transcript_overlay(tui);
+            ) && !parked
+            {
+                self.close_transcript_overlay(tui);
+            }
         }
-        merge_older_turns(&mut store.lock().await.turns, turns);
+        drop(store);
 
         if parked || tui.is_owned_screen() {
             self.finish_owned_history_page(tui, app_server, thread_id);
@@ -242,9 +291,12 @@ impl App {
     }
 
     /// Project each terminal row on the page containing the end of its turn.
+    ///
+    /// Also returns when each projected entry happened, keyed by [`history_times::key`]: the
+    /// time of the item that started it (`item_time_ms`), or its turn's start.
     #[allow(
         clippy::too_many_arguments,
-        reason = "Projection needs the thread context and whether its split turn has a rendered end."
+        reason = "Projection needs the thread context, item times, and whether its split turn has a rendered end."
     )]
     fn project_older_history_cells(
         &mut self,
@@ -256,7 +308,8 @@ impl App {
         visibility: RawReasoningVisibility,
         relocate_split_images: bool,
         preloaded: bool,
-    ) -> (TranscriptCells, TranscriptCells) {
+        item_time_ms: impl Fn(&str, &str) -> Option<i64>,
+    ) -> (TranscriptCells, TranscriptCells, HistoryCellTimes) {
         let mut unfinished = HashSet::new();
         if matches!(self.app_server_target, AppServerTarget::Cloud)
             && let Some(thread) = self.view_for_thread_mut(thread_id)
@@ -285,16 +338,37 @@ impl App {
         if items.is_empty() && !preloaded {
             return Default::default();
         }
+        let turn_starts = turns
+            .iter()
+            .filter_map(|turn| {
+                let started_at = history_times::local_time(turn.started_at?)?;
+                Some((turn.id.as_str(), started_at))
+            })
+            .collect::<HashMap<_, _>>();
+        let mut times = HistoryCellTimes::new();
         let mut cells = Vec::new();
         let mut split_images = Vec::new();
-        let project = |items: &[(String, ThreadItemPayload)], config: &Config| {
-            thread_items_to_transcript_cells(
+        let project = |items: &[(String, ThreadItemPayload)],
+                       config: &Config,
+                       times: &mut HistoryCellTimes| {
+            let (projected, sources) = thread_items_to_transcript_cells_with_sources(
                 Some(thread_id),
                 cwd,
                 items.iter().map(|(_, item)| item.clone()),
                 visibility,
                 Some(config),
-            )
+            );
+            // Date each entry by the item that started it, or by its turn's start.
+            for (cell, source) in projected.iter().zip(sources) {
+                let (turn_id, item) = &items[source];
+                if let Some(at) = item_time_ms(turn_id, item.id())
+                    .and_then(history_times::local_time_ms)
+                    .or_else(|| turn_starts.get(turn_id.as_str()).copied())
+                {
+                    times.insert(history_times::key(cell), at);
+                }
+            }
+            projected
         };
         for (range, turn_end) in completion::group_turn_items(&items, turns) {
             let start = cells.len();
@@ -310,9 +384,9 @@ impl App {
                         unfinished.get(&key).cloned()
                     });
                     let split = chunk.len() - usize::from(anchor.is_some());
-                    cells.extend(project(&chunk[..split], &self.config));
+                    cells.extend(project(&chunk[..split], &self.config, &mut times));
                     if let Some(key) = anchor {
-                        let mut cell = project(&chunk[split..], &self.config)
+                        let mut cell = project(&chunk[split..], &self.config, &mut times)
                             .into_iter()
                             .next()
                             .unwrap_or_else(|| {
@@ -365,7 +439,15 @@ impl App {
                         .completion_cell(turn, Some(ReplayKind::ResumeInitialMessages))
                 })
             {
-                cells.push(Arc::new(completion));
+                let completion: Arc<dyn HistoryCell> = Arc::new(completion);
+                if let Some(completed_at) = turn
+                    .completed_at
+                    .or(turn.started_at)
+                    .and_then(history_times::local_time)
+                {
+                    times.insert(history_times::key(&completion), completed_at);
+                }
+                cells.push(completion);
             }
         }
         for cell in cells
@@ -375,7 +457,7 @@ impl App {
         {
             self.link_viewed_image(cell, self.app_server_target.thread_params_mode());
         }
-        (cells, split_images)
+        (cells, split_images, times)
     }
 
     pub(super) fn insert_recovered_history_cell(
@@ -569,11 +651,41 @@ fn split_image_insertion(
     )
 }
 
+/// Count the leading turns holding a page's items; older pages only reach the oldest turns.
+fn leading_page_turns(turns: &[Turn], items: &[(String, ThreadItemPayload)]) -> usize {
+    let mut remaining = items
+        .iter()
+        .map(|(turn_id, _)| turn_id.as_str())
+        .collect::<HashSet<_>>();
+    let mut end = 0;
+    for (index, turn) in turns.iter().enumerate() {
+        if remaining.is_empty() {
+            break;
+        }
+        if remaining.remove(turn.id.as_str()) {
+            end = index + 1;
+        }
+    }
+    end
+}
+
 /// Classify internal review prompts across page boundaries before rendering any older items.
 pub(super) fn hidden_review_item_ids(turns: &[Turn]) -> HashSet<(&str, &str)> {
+    hidden_review_item_ids_through(turns, turns.len())
+}
+
+/// Like [`hidden_review_item_ids`], for a page that loaded the first `page_turns` turns.
+///
+/// Classification flows forward from the oldest turn. Past the first `page_turns` turns and the
+/// one after them, later turns keep their classification unless a review continues into them,
+/// so the scan stops there instead of revisiting the whole loaded thread for every page.
+fn hidden_review_item_ids_through(turns: &[Turn], page_turns: usize) -> HashSet<(&str, &str)> {
     let mut hidden = HashSet::new();
     let mut review_mode = false;
     for (index, turn) in turns.iter().enumerate() {
+        if index > page_turns && !review_mode {
+            break;
+        }
         let hidden_nested_review_turn = index
             .checked_sub(/*rhs*/ 1)
             .and_then(|previous| turns.get(previous))
