@@ -8770,9 +8770,9 @@ model_reasoning_effort = "low"
         .split_once("An unused checkout was created at ")
         .expect("checkout marker");
     let (path, _) = with_path
-        .split_once("; remove it with")
+        .split_once("; to remove it")
         .expect("cleanup marker");
-    insta::assert_snapshot!(error.replace(path, "<CHECKOUT>"), @"■ Cannot fork into this worktree because developer instructions differ. Start a new conversation instead. An unused checkout was created at <CHECKOUT>; remove it with `git worktree remove <checkout-path>` from the source repository.");
+    insta::assert_snapshot!(error.replace(path, "<CHECKOUT>"), @"■ Cannot fork into this worktree because developer instructions differ. Start a new conversation instead. An unused checkout was created at <CHECKOUT>; to remove it, run `git worktree remove <checkout-path>` without --force from the source repository.");
     let retained = std::iter::from_fn(|| events.try_recv().ok())
         .filter_map(|event| match event {
             AppEvent::InsertHistoryCell(cell) => {
@@ -8786,7 +8786,7 @@ model_reasoning_effort = "low"
         .split_once("A checkout was retained at ")
         .expect("retained checkout marker");
     let (path, _) = with_path
-        .split_once("; remove it with")
+        .split_once("; to remove it")
         .expect("retained checkout cleanup marker");
     assert_eq!(
         dunce::canonicalize(path)?,

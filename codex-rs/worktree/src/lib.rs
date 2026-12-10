@@ -1,4 +1,5 @@
 mod git;
+mod jj;
 mod metadata;
 mod paths;
 mod settings;
@@ -43,6 +44,18 @@ pub struct CreateWorktree {
     pub base: Option<String>,
 }
 
+/// Describes how to delete a retained checkout by hand, for user-facing messages.
+///
+/// The returned clause starts with a verb and refers to the checkout as
+/// `<checkout-path>`, so the message must name the path separately.
+pub fn manual_removal_instructions(checkout: &Path) -> &'static str {
+    if jj::is_workspace(checkout) {
+        "run `jj workspace forget` inside <checkout-path>, then delete <checkout-path>"
+    } else {
+        "run `git worktree remove <checkout-path>` without --force from the source repository"
+    }
+}
+
 /// Creates and identifies worktrees using the existing Codex Desktop contract.
 #[derive(Clone, Debug)]
 pub struct WorktreeManager {
@@ -85,64 +98,10 @@ impl WorktreeManager {
         )?;
         let root = allocate_worktree_root(&self.settings.root, repository_name)?;
 
-        let result = git_output(
-            &source_root,
-            GitOperation::WorkingTree,
-            [
-                OsStr::new("worktree"),
-                OsStr::new("add"),
-                OsStr::new("--detach"),
-                OsStr::new("--no-checkout"),
-                root.as_os_str(),
-                OsStr::new(&head_sha),
-            ],
-        );
-        if let Err(error) = result {
-            remove_empty_bucket(&root);
-            return Err(error).context("cannot create managed worktree");
-        }
-
-        // Write only the destination's config, without changing shared settings or
-        // enabling worktreeConfig for the source repository.
-        let result = git_path(
-            &root,
-            [
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-path",
-                "config.worktree",
-            ],
-        )
-        .and_then(|config| {
-            git_output(
-                &root,
-                GitOperation::Metadata,
-                [
-                    OsStr::new("config"),
-                    OsStr::new("--file"),
-                    config.as_os_str(),
-                    OsStr::new("core.worktree"),
-                    root.as_os_str(),
-                ],
-            )?;
-            // Discover destination-only filters before materializing files, and pin
-            // the working tree even when per-worktree configuration is disabled.
-            git_output(
-                &root,
-                GitOperation::WorkingTree,
-                [
-                    "--work-tree=.",
-                    "reset",
-                    "--hard",
-                    "--no-recurse-submodules",
-                    head_sha.as_str(),
-                ],
-            )
-        });
-        if let Err(error) = result {
-            remove_worktree(&source_root, &root)
-                .context("cannot roll back an incomplete managed worktree")?;
-            return Err(error).context("cannot populate managed worktree");
+        if jj::is_workspace(&source_root) {
+            create_jj_checkout(&source_root, &root, &head_sha)?;
+        } else {
+            create_git_checkout(&source_root, &root, &head_sha)?;
         }
 
         let cwd = root.join(relative_cwd);
@@ -281,7 +240,11 @@ impl WorktreeManager {
         metadata::owner(&checkout)
     }
 
-    /// Remove a currently registered checkout from this repository, refusing local changes.
+    /// Remove a currently registered checkout from this repository.
+    ///
+    /// Git checkouts with local changes are refused. Jujutsu workspaces are first
+    /// snapshotted, so their changes remain in the forgotten working-copy commit.
+    /// Both refuse ignored local files, which neither tool can preserve.
     pub fn remove(&self, source_cwd: &Path, root: &Path) -> Result<()> {
         let checkout = self
             .list(source_cwd)?
@@ -301,6 +264,7 @@ impl WorktreeManager {
         if source_cwd.starts_with(&checkout_root) {
             bail!("switch to another checkout before deleting the current worktree");
         }
+        let is_jj_workspace = jj::is_workspace(&checkout_root);
         let ignored = git_output(
             &checkout.root,
             GitOperation::WorkingTree,
@@ -312,8 +276,30 @@ impl WorktreeManager {
                 OsStr::new("-z"),
             ],
         )?;
-        if !ignored.stdout.is_empty() {
+        // jj ignores its own metadata directory, which is removed with the workspace.
+        if ignored
+            .stdout
+            .split(|byte| *byte == b'\0')
+            .any(|path| !path.is_empty() && !(is_jj_workspace && jj::is_metadata_path(path)))
+        {
             bail!("worktree contains ignored local files; remove them before deleting it");
+        }
+        if is_jj_workspace {
+            jj::snapshot(&checkout_root)?;
+            if !jj::forget_workspace_at(&checkout.source_root, &checkout_root)? {
+                bail!(
+                    "{} is not a jj workspace of this repository",
+                    checkout_root.display()
+                );
+            }
+            fs::remove_dir_all(&checkout_root).with_context(|| {
+                format!(
+                    "cannot delete forgotten workspace {}",
+                    checkout_root.display()
+                )
+            })?;
+            remove_empty_bucket(root);
+            return Ok(());
         }
         git_output(
             &checkout.source_root,
@@ -346,7 +332,97 @@ impl WorktreeManager {
     }
 }
 
+fn create_git_checkout(source_root: &Path, root: &Path, head_sha: &str) -> Result<()> {
+    let result = git_output(
+        source_root,
+        GitOperation::WorkingTree,
+        [
+            OsStr::new("worktree"),
+            OsStr::new("add"),
+            OsStr::new("--detach"),
+            OsStr::new("--no-checkout"),
+            root.as_os_str(),
+            OsStr::new(head_sha),
+        ],
+    );
+    if let Err(error) = result {
+        remove_empty_bucket(root);
+        return Err(error).context("cannot create managed worktree");
+    }
+
+    // Write only the destination's config, without changing shared settings or
+    // enabling worktreeConfig for the source repository.
+    let result = git_path(
+        root,
+        [
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "config.worktree",
+        ],
+    )
+    .and_then(|config| {
+        git_output(
+            root,
+            GitOperation::Metadata,
+            [
+                OsStr::new("config"),
+                OsStr::new("--file"),
+                config.as_os_str(),
+                OsStr::new("core.worktree"),
+                root.as_os_str(),
+            ],
+        )?;
+        // Discover destination-only filters before materializing files, and pin
+        // the working tree even when per-worktree configuration is disabled.
+        git_output(
+            root,
+            GitOperation::WorkingTree,
+            [
+                "--work-tree=.",
+                "reset",
+                "--hard",
+                "--no-recurse-submodules",
+                head_sha,
+            ],
+        )
+    });
+    if let Err(error) = result {
+        remove_worktree(source_root, root)
+            .context("cannot roll back an incomplete managed worktree")?;
+        return Err(error).context("cannot populate managed worktree");
+    }
+    Ok(())
+}
+
+/// Creates a colocated jj workspace, which jj checks out and registers with Git.
+/// Only colocated repositories reach this path, because creation already
+/// requires a Git repository.
+fn create_jj_checkout(source_root: &Path, root: &Path, head_sha: &str) -> Result<()> {
+    let bucket = root
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(OsStr::to_str)
+        .context("managed worktree bucket is not valid UTF-8")?;
+    if let Err(error) = jj::add_workspace(source_root, root, &format!("codex-{bucket}"), head_sha) {
+        // jj may have registered the workspace before failing to check it out.
+        // Forget only a registration at this root, never one found by name.
+        let _ = jj::forget_workspace_at(source_root, root);
+        let _ = fs::remove_dir_all(root);
+        remove_empty_bucket(root);
+        return Err(error).context("cannot create managed jj workspace");
+    }
+    Ok(())
+}
+
 fn remove_worktree(source_root: &Path, root: &Path) -> Result<()> {
+    if jj::is_workspace(root) {
+        let result = jj::forget_workspace_at(source_root, root).map(|_| ());
+        let removed = fs::remove_dir_all(root)
+            .with_context(|| format!("cannot delete workspace {}", root.display()));
+        remove_empty_bucket(root);
+        return result.and(removed);
+    }
     let result = git_output(
         source_root,
         GitOperation::WorkingTree,

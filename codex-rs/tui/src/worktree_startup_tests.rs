@@ -13,8 +13,8 @@ fn recovery_message_names_checkout_and_safe_manual_action() {
     insta::assert_snapshot!(recovery.message(), @r#"
     Startup did not finish binding a thread to this worktree: "checkout with spaces"
     The checkout was kept. Inspect it and confirm no session is using it.
-    To remove it, run `git worktree remove <checkout-path>` from the source repository,
-    replacing <checkout-path> with the path above. Do not use --force.
+    To remove it, run `git worktree remove <checkout-path>` without --force from the source repository,
+    replacing <checkout-path> with the path above.
     "#);
 }
 

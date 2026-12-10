@@ -583,8 +583,9 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
             .await?;
         if source_config.active_project.is_untrusted() {
             anyhow::bail!(
-                "--worktree requires a source that is not explicitly untrusted; unused checkout at {} remains. Remove it manually with `git worktree remove` when safe",
-                worktree.checkout.display()
+                "--worktree requires a source that is not explicitly untrusted; unused checkout at {} remains. To remove it when safe, {}",
+                worktree.checkout.display(),
+                codex_worktree::manual_removal_instructions(&worktree.checkout),
             );
         }
     }

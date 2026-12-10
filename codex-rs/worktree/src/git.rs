@@ -141,8 +141,28 @@ pub fn default_worktree_base(cwd: &Path) -> Result<String> {
 
 fn base_git_command(cwd: &Path) -> Command {
     let mut command = Command::new("git");
-    // Git wrappers export repository-local state to their children. Select this
-    // repository from cwd, and install only our own per-command config below.
+    remove_git_selectors(&mut command);
+    command
+        .current_dir(cwd)
+        .arg("-c")
+        .arg(SAFE_BARE_REPOSITORY_CONFIG)
+        .arg("-c")
+        .arg(format!("core.hooksPath={DISABLED_HOOKS_PATH}"))
+        .arg("-c")
+        .arg("core.fsmonitor=")
+        .arg("-c")
+        .arg("attr.tree=")
+        .arg("-c")
+        .arg("core.attributesFile=")
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    scrub_non_inheritable_env_vars(&mut command);
+    command
+}
+
+/// Git wrappers export repository-local state to their children. Remove it so
+/// the repository is selected from the command's working directory instead.
+pub(crate) fn remove_git_selectors(command: &mut Command) {
     for name in [
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
         "GIT_CEILING_DIRECTORIES",
@@ -163,22 +183,6 @@ fn base_git_command(cwd: &Path) -> Command {
     ] {
         command.env_remove(name);
     }
-    command
-        .current_dir(cwd)
-        .arg("-c")
-        .arg(SAFE_BARE_REPOSITORY_CONFIG)
-        .arg("-c")
-        .arg(format!("core.hooksPath={DISABLED_HOOKS_PATH}"))
-        .arg("-c")
-        .arg("core.fsmonitor=")
-        .arg("-c")
-        .arg("attr.tree=")
-        .arg("-c")
-        .arg("core.attributesFile=")
-        .env("GIT_LFS_SKIP_SMUDGE", "1")
-        .env("GIT_TERMINAL_PROMPT", "0");
-    scrub_non_inheritable_env_vars(&mut command);
-    command
 }
 
 fn configured_filters(cwd: &Path) -> Result<BTreeSet<String>> {

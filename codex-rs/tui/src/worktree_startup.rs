@@ -110,9 +110,10 @@ impl StartupRecovery {
         format!(
             "Startup did not finish binding a thread to this worktree: {:?}\n\
              The checkout was kept. Inspect it and confirm no session is using it.\n\
-             To remove it, run `git worktree remove <checkout-path>` from the source repository,\n\
-             replacing <checkout-path> with the path above. Do not use --force.",
-            self.root
+             To remove it, {},\n\
+             replacing <checkout-path> with the path above.",
+            self.root,
+            codex_worktree::manual_removal_instructions(&self.root),
         )
     }
 

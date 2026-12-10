@@ -8,7 +8,7 @@ expression: rendered
   1 | model = [
     |          ^
   unclosed array, expected `]`
-   A checkout was retained at <worktree>; remove it with `git worktree remove <checkout-path>` from the source repository if it is no longer needed.
+   A checkout was retained at <worktree>; to remove it if it is no longer needed, run `git worktree remove <checkout-path>` without --force from the source repository.
 
 
 › 1. Return to command center

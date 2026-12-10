@@ -312,8 +312,9 @@ impl App {
         reason: impl std::fmt::Display,
     ) {
         self.working_directory_error(format!(
-            "{reason} A checkout was retained at {}; remove it with `git worktree remove <checkout-path>` from the source repository if it is no longer needed.",
-            checkout.root.display()
+            "{reason} A checkout was retained at {}; to remove it if it is no longer needed, {}.",
+            checkout.root.display(),
+            codex_worktree::manual_removal_instructions(&checkout.root),
         ));
     }
 }

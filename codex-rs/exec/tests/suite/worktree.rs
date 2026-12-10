@@ -376,7 +376,10 @@ async fn worktree_start_and_fork_use_host_pool_and_preserve_legacy_resume() -> a
                         .as_ref()
                 )
             );
-            assert!(stderr.contains("Remove it manually with `git worktree remove`"));
+            assert!(
+                stderr
+                    .contains("To remove it when safe, run `git worktree remove <checkout-path>`")
+            );
             assert!(
                 server
                     .received_requests()

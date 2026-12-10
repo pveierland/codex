@@ -79,8 +79,9 @@ impl App {
                 && self.chat_widget.has_misalignment_policy_violation())
         {
             self.chat_widget.add_error_message(format!(
-                "Cannot continue into the new worktree while the session is offline or blocked by a policy warning. An unused checkout was created at {}; remove it with `git worktree remove <checkout-path>` from the source repository.",
-                checkout.root.display()
+                "Cannot continue into the new worktree while the session is offline or blocked by a policy warning. An unused checkout was created at {}; to remove it, {}.",
+                checkout.root.display(),
+                codex_worktree::manual_removal_instructions(&checkout.root),
             ));
             return Ok(());
         }
@@ -91,8 +92,9 @@ impl App {
                 .can_change_working_directory(source_thread_id)
         {
             self.chat_widget.add_error_message(format!(
-                "The source conversation changed while creating the worktree. An unused checkout was created at {}; remove it with `git worktree remove <checkout-path>` from the source repository.",
-                checkout.root.display()
+                "The source conversation changed while creating the worktree. An unused checkout was created at {}; to remove it, {}.",
+                checkout.root.display(),
+                codex_worktree::manual_removal_instructions(&checkout.root),
             ));
             return Ok(());
         }
@@ -117,8 +119,9 @@ impl App {
         .await;
         if self.pending_managed_worktree_attach.is_none() {
             return Err(color_eyre::eyre::eyre!(
-                "Could not start a session in the managed worktree. A checkout was retained at {}; remove it with `git worktree remove <checkout-path>` from the source repository if it is no longer needed.",
-                checkout_root.display()
+                "Could not start a session in the managed worktree. A checkout was retained at {}; to remove it if it is no longer needed, {}.",
+                checkout_root.display(),
+                codex_worktree::manual_removal_instructions(&checkout_root),
             ));
         }
         Ok(())
@@ -321,8 +324,9 @@ impl App {
             )
         {
             return self.working_directory_error(format!(
-                "Cannot fork into this worktree because developer instructions differ. Start a new conversation instead. An unused checkout was created at {}; remove it with `git worktree remove <checkout-path>` from the source repository.",
-                checkout.root.display()
+                "Cannot fork into this worktree because developer instructions differ. Start a new conversation instead. An unused checkout was created at {}; to remove it, {}.",
+                checkout.root.display(),
+                codex_worktree::manual_removal_instructions(&checkout.root),
             ));
         }
         let mut destination_defaults = None;

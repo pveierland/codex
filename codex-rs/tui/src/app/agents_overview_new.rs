@@ -35,7 +35,7 @@ impl App {
         title: Option<&'static str>,
         reason: impl std::fmt::Display,
     ) {
-        self.show_agents_overview_error(title, format!("{reason} A checkout was retained at {}; remove it with `git worktree remove <checkout-path>` from the source repository if it is no longer needed.", checkout.root.display()));
+        self.show_agents_overview_error(title, format!("{reason} A checkout was retained at {}; to remove it if it is no longer needed, {}.", checkout.root.display(), codex_worktree::manual_removal_instructions(&checkout.root)));
     }
 
     pub(in crate::app) async fn new_agents_overview_session(
